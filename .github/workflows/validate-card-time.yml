@@ -1,0 +1,72 @@
+name: 文档构建耗时对照
+on:
+  push:
+    branches: [ci/verify-doc-timing-0b7f8bf91d]
+permissions:
+  contents: read
+jobs:
+  timing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 36
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      NODE_OPTIONS: --max-old-space-size=4096
+      RAYON_NUM_THREADS: "2"
+      HUSKY: "0"
+      BACKEND_URL: http://127.0.0.1:37917
+      LEADERBOARD_API_URL: http://127.0.0.1:37917/api/public/leaderboard
+      BASE: 0de1ddee9f09b4489002520d4e1a325c8daa070c
+      WITH_CARD: 0b7f8bf91d3c69c3d8b9a5484210adcd656eb318
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: 同机两轮交叉对照
+        run: |
+          set -euo pipefail
+          corepack enable
+          git diff --exit-code "$BASE" "$WITH_CARD" -- package.json pnpm-lock.yaml
+          export RESULTS="$RUNNER_TEMP/measurements"
+          # 基准和候选各做两次干净构建，仅计 pnpm build；安装和验收不计时。
+          index=0
+          for commit in "$BASE" "$WITH_CARD" "$WITH_CARD" "$BASE"; do
+            index=$((index+1))
+            dir="$RUNNER_TEMP/timing-$index"
+            git worktree add --quiet --detach "$dir" "$commit"
+            (
+              cd "$dir"
+              export IH_BUILD_SHA=$commit
+              test ! -e .next
+              pnpm install --frozen-lockfile --prefer-offline --reporter=append-only | tail -n 3
+              python3 - <<'PY'
+          import os, time, subprocess
+          start = time.monotonic()
+          subprocess.run(["pnpm","build"],check=True)
+          duration = time.monotonic() - start
+          line = f"{os.environ['IH_BUILD_SHA']} {duration:.3f}"
+          print(line)
+          with open(os.environ["RESULTS"],"a") as f:
+              print(line,file=f)
+          PY
+              if [[ "$commit" == "$WITH_CARD" ]]; then
+                node scripts/verify-doc-cards.mjs
+              fi
+            )
+          done
+          python3 - <<'PY'
+          import os
+          from statistics import mean
+          pairs=[row.split() for row in open(os.environ["RESULTS"])]
+          def durations(sha):
+              return [float(sec) for key,sec in pairs if key==sha]
+          a,b=durations(os.environ["BASE"]),durations(os.environ["WITH_CARD"])
+          assert len(a)==len(b)==2
+          ratio=mean(b)/mean(a)
+          print("基准秒",a,"候选秒",b,"平均增幅",f"{ratio-1:.2%}")
+          assert ratio < 1.30
+          PY
